@@ -2518,6 +2518,58 @@ def test_ssh_json_emits_connection_record(home: Path, monkeypatch) -> None:
     assert TOKEN not in result.output
 
 
+def test_ssh_mcp_prints_instead_of_exec(home: Path, monkeypatch) -> None:
+    """Under MCP the command prints even without ``--print`` and never execs."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+    monkeypatch.setenv("AUTODL_MCP", "1")
+    monkeypatch.setattr(
+        instance_commands.os,
+        "execvp",
+        lambda *args: pytest.fail("ssh must not execute under MCP"),
+    )
+
+    result = CliRunner().invoke(main, ["instance", "ssh", SSH_INSTANCE_UUID])
+
+    assert result.exit_code == 0, result.output
+    assert SSH_PRINT_COMMAND in result.output
+    assert TOKEN not in result.output
+
+
+def test_ssh_mcp_prints_a_remote_command(home: Path, monkeypatch) -> None:
+    """A remote command reaches the printed argv under MCP."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+    monkeypatch.setenv("AUTODL_MCP", "1")
+    monkeypatch.setattr(
+        instance_commands.os,
+        "execvp",
+        lambda *args: pytest.fail("ssh must not execute under MCP"),
+    )
+
+    result = CliRunner().invoke(main, ["instance", "ssh", SSH_INSTANCE_UUID, "--command", "nvidia-smi"])
+
+    assert result.exit_code == 0, result.output
+    assert f"{SSH_PRINT_COMMAND} nvidia-smi" in result.output
+
+
+def test_ssh_mcp_json_still_emits_json(home: Path, monkeypatch) -> None:
+    """``--json`` wins over the MCP print fallback and still never execs."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+    monkeypatch.setenv("AUTODL_MCP", "1")
+    monkeypatch.setattr(
+        instance_commands.os,
+        "execvp",
+        lambda *args: pytest.fail("ssh must not execute under MCP"),
+    )
+
+    result = CliRunner().invoke(main, ["--json", "instance", "ssh", SSH_INSTANCE_UUID])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["command"] == SSH_PRINT_COMMAND
+
+
 def test_ssh_resolves_exact_name_and_unique_substring(home: Path, monkeypatch) -> None:
     """A running instance is found by exact name and by case-insensitive substring."""
     _seed_token()

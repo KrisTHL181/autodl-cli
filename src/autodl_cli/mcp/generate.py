@@ -2,8 +2,8 @@
 
 The walker, signature synthesis, and argv encoding live in
 :mod:`click2mcp.generator`. This module only names the autodl CLI, excludes the
-one command that cannot run over MCP, and keeps the ``generate_tools`` entry
-point working.
+commands that cannot run over MCP, and keeps the ``generate_tools`` entry point
+working.
 """
 
 from __future__ import annotations
@@ -23,11 +23,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 #: Commands that cannot work over MCP. ``auth paste`` reads credentials from
-#: stdin, and the MCP child runs with ``stdin=/dev/null``. ``instance ssh``
-#: replaces the process with an interactive ssh session, which would hang the
-#: MCP child. Both are excluded from typed tools and refused by ``autodl_run``.
-#: ``instance ssh-config`` only prints text and stays exposed.
-EXCLUDED_PATHS: frozenset[tuple[str, ...]] = frozenset({("auth", "paste"), ("instance", "ssh")})
+#: stdin, and the MCP child runs with ``stdin=/dev/null``. It is excluded from
+#: typed tools and refused by ``autodl_run``. ``instance ssh`` is *not* excluded:
+#: the server sets ``AUTODL_MCP=1`` on every child, and the command prints the
+#: ssh command instead of exec'ing it in that mode. ``instance ssh-config`` only
+#: prints text and stays exposed.
+EXCLUDED_PATHS: frozenset[tuple[str, ...]] = frozenset({("auth", "paste")})
 
 
 def _load_cli() -> click.Group | None:

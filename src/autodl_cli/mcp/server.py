@@ -7,7 +7,9 @@ it for autodl.
 
 Commands run as subprocesses with ``stdin=/dev/null``, so ``autodl auth paste`` —
 which reads credentials from stdin — is excluded from the typed tools and refused
-by ``autodl_run``.
+by ``autodl_run``. Every child also receives ``AUTODL_MCP=1``, which ``instance
+ssh`` uses to print the ssh command instead of exec'ing a process that would hang
+the server.
 """
 
 from __future__ import annotations
@@ -28,6 +30,9 @@ Two escape hatches remain:
 - `autodl_help(path)` prints the CLI's own `--help` for any command path.
 - `autodl_run(args)` runs an arbitrary command line, for anything the typed tools
   do not cover. `autodl auth paste` is refused because it needs stdin.
+
+Children run with `AUTODL_MCP=1`. In that mode `instance_ssh` prints the ssh
+command instead of connecting, since the child has no terminal.
 
 How long a command may run is the client's decision, not this server's: a call
 returns when the command finishes.
@@ -54,6 +59,7 @@ else:
         exclude=EXCLUDED_PATHS,
         inherit_group_options=True,
         escape_hatches=True,
+        env={"AUTODL_MCP": "1"},
     )
     mcp = _bridge.server
 

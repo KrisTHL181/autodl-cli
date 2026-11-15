@@ -6,6 +6,7 @@ client construction.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import click
@@ -15,6 +16,21 @@ from autodl_cli.config import DEFAULT_PROFILE, current_profile, get_app_version,
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+#: Environment variable the MCP server sets on every child invocation.
+MCP_ENV_VAR = "AUTODL_MCP"
+
+
+def is_mcp_invocation() -> bool:
+    """Report whether this process was started by the MCP server.
+
+    The server sets :data:`MCP_ENV_VAR` to ``"1"`` for typed tools and
+    ``autodl_run`` alike, so commands that would otherwise take over the
+    terminal can degrade to printing their result instead.
+
+    :returns: ``True`` when running inside an MCP child invocation.
+    """
+    return os.environ.get(MCP_ENV_VAR) == "1"
 
 
 def build_client(token: str | None, config: Mapping[str, object]) -> AutoDLClient:

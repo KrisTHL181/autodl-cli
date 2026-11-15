@@ -344,7 +344,9 @@ status is not exactly `running` (start it with `instance power-on` first). The
 API exposes no SSH password, so ssh prompts for it interactively. `--command`
 runs a single remote command instead of an interactive shell; `-o/--ssh-option`
 passes an extra ssh option through verbatim; `-i/--identity` selects a private
-key. `--print` shows the command instead of executing it. `instance ssh-config`
+key. `--print` shows the command instead of executing it. Under MCP
+(`AUTODL_MCP=1`) the command is always printed instead of executed, even without
+`--print`, because the child process has no terminal. `instance ssh-config`
 renders `Host` blocks for one or more instances (all instances with a parseable
 SSH command when no TARGET is given), with aliases built from the instance name
 or UUID and a `--prefix` (default `autodl`). `--write PATH` replaces the region
@@ -468,7 +470,9 @@ autodl-mcp --groups instance    # only the instance commands
 ```
 
 `auth paste` is excluded from the typed tools because it reads credentials from
-stdin, which the MCP child process does not have.
+stdin, which the MCP child process does not have. Every child runs with
+`AUTODL_MCP=1`, so `instance_ssh` is available as a typed tool: it prints the
+ssh command instead of connecting.
 
 ### 📦 Python SDK
 

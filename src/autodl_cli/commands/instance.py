@@ -27,7 +27,8 @@ modify, or clear an automatic shutdown time. ``wait`` polls the instance list
 until a target status is reached, and ``power-on``, ``create``, ``clone``, and
 ``save-image`` can wait the same way behind ``--wait``. ``ssh`` resolves a
 target instance, checks that it is running, and replaces the process with an
-interactive ssh session; ``ssh-config`` renders ``Host`` blocks for one or more
+interactive ssh session — or, under MCP or with ``--print``, prints the command
+instead; ``ssh-config`` renders ``Host`` blocks for one or more
 instances and can update a managed marker region in ``~/.ssh/config``.
 """
 
@@ -43,7 +44,7 @@ from pathlib import Path
 import click
 
 from autodl_cli import output
-from autodl_cli.commands._helpers import build_client, require_token
+from autodl_cli.commands._helpers import build_client, is_mcp_invocation, require_token
 from autodl_cli.config import load_config
 from autodl_cli.errors import AutoDLError
 from autodl_cli.handlers import image as image_handler
@@ -622,7 +623,10 @@ def detail_command(ctx: click.Context, instance_uuid: str) -> None:
 
 @instance.command(
     "ssh",
-    help="Open an SSH session to a running instance; ssh prompts for the password.",
+    help=(
+        "Open an SSH session to a running instance; ssh prompts for the password. "
+        "Under MCP (AUTODL_MCP=1) the command is printed instead of run."
+    ),
 )
 @click.argument("target")
 @click.option(
@@ -664,6 +668,10 @@ def ssh_command(
     The AutoDL API exposes no SSH password, so ssh prompts for it interactively.
     ``--print`` shows the command instead of executing it.
 
+    Inside an MCP child invocation (``AUTODL_MCP=1``) the command is always
+    printed instead of executed, even without ``--print``: the child has no
+    terminal and replacing it with ssh would hang the server.
+
     :param ctx: Click context; ``ctx.obj["json"]`` selects JSON output.
     :param target: Instance UUID, name, or unique substring.
     :param remote_command: Command to run remotely instead of a shell.
@@ -691,6 +699,7 @@ def ssh_command(
         raise click.ClickException(f"Instance {_instance_label(instance)} has no usable ssh_command.")
 
     argv = _ssh_argv(connection, ssh_options, identity, remote_command)
+    print_only = print_only or is_mcp_invocation()
 
     if as_json:
         name = instance.get("name")
