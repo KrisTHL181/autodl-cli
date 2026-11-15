@@ -280,6 +280,14 @@ autodl instance list
 autodl instance list --status running -q 4090
 autodl instance list --unbind-sub-user
 autodl instance detail <instance-uuid>
+autodl instance ssh <instance-uuid>
+autodl instance ssh <instance-uuid> --command "nvidia-smi"
+autodl instance ssh <instance-uuid> -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=no
+autodl instance ssh <instance-uuid> --print
+autodl instance ssh-config
+autodl instance ssh-config <instance-uuid>
+autodl instance ssh-config --prefix lab
+autodl instance ssh-config --write ~/.ssh/config
 autodl instance wait <instance-uuid>
 autodl instance wait <instance-uuid> --until shutdown --timeout 600
 autodl instance power-on <instance-uuid>
@@ -329,6 +337,19 @@ immediately; it is irreversible, so the command asks for confirmation unless
 `--yes` is passed. `save-image` posts to
 `/api/v1/instance/image/save`; AutoDL accepts the request immediately, and the
 image appears under the account's private images once the save finishes.
+
+`instance ssh` resolves TARGET by exact UUID, then exact name, then a unique
+case-insensitive substring of either UUID or name, and refuses an instance whose
+status is not exactly `running` (start it with `instance power-on` first). The
+API exposes no SSH password, so ssh prompts for it interactively. `--command`
+runs a single remote command instead of an interactive shell; `-o/--ssh-option`
+passes an extra ssh option through verbatim; `-i/--identity` selects a private
+key. `--print` shows the command instead of executing it. `instance ssh-config`
+renders `Host` blocks for one or more instances (all instances with a parseable
+SSH command when no TARGET is given), with aliases built from the instance name
+or UUID and a `--prefix` (default `autodl`). `--write PATH` replaces the region
+between the managed-block markers in PATH, or appends one when they are absent,
+leaving everything outside the markers untouched.
 
 `instance wait` polls the instance list until the instance reaches `--until
 running` (the default), `shutdown`, or `released`. `released` also succeeds when

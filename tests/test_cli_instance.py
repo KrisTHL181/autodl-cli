@@ -2461,3 +2461,357 @@ def test_save_image_wait_timeout_is_a_clean_click_exception(home: Path, monkeypa
     assert result.exit_code == 1
     assert "Timed out after 1s waiting for image" in result.output
     assert "Traceback" not in result.output
+
+
+SSH_INSTANCE_UUID = INSTANCES[0]["uuid"]
+SSH_PRINT_COMMAND = "ssh -p 39684 root@connect.nmb2.seetacloud.com"
+
+
+def _patch_instances(monkeypatch, instances: list[dict[str, object]]) -> None:
+    """Make ``instance list`` return a fixed set of instances.
+
+    :param monkeypatch: pytest's monkeypatch fixture.
+    :param instances: Instances the command should see.
+    """
+    monkeypatch.setattr(
+        instance_commands.instance_handler,
+        "list_instances",
+        lambda client, **kwargs: instances,
+    )
+
+
+def test_ssh_print_emits_exact_command_without_exec(home: Path, monkeypatch) -> None:
+    """``--print`` shows the built argv and never replaces the process."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+    monkeypatch.setattr(
+        instance_commands.os,
+        "execvp",
+        lambda *args: pytest.fail("ssh must not execute when --print is set"),
+    )
+
+    result = CliRunner().invoke(main, ["instance", "ssh", SSH_INSTANCE_UUID, "--print"])
+
+    assert result.exit_code == 0, result.output
+    assert SSH_PRINT_COMMAND in result.output
+    assert TOKEN not in result.output
+
+
+def test_ssh_json_emits_connection_record(home: Path, monkeypatch) -> None:
+    """The root ``--json`` switch emits the resolved connection and argv."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+    monkeypatch.setattr(instance_commands.os, "execvp", lambda *args: pytest.fail("--json must not exec"))
+
+    result = CliRunner().invoke(main, ["--json", "instance", "ssh", SSH_INSTANCE_UUID, "--print"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {
+        "uuid": SSH_INSTANCE_UUID,
+        "name": "",
+        "status": "running",
+        "host": "connect.nmb2.seetacloud.com",
+        "port": 39684,
+        "user": "root",
+        "command": SSH_PRINT_COMMAND,
+    }
+    assert TOKEN not in result.output
+
+
+def test_ssh_resolves_exact_name_and_unique_substring(home: Path, monkeypatch) -> None:
+    """A running instance is found by exact name and by case-insensitive substring."""
+    _seed_token()
+    running = [dict(INSTANCES[1], status="running")]
+    _patch_instances(monkeypatch, running)
+    monkeypatch.setattr(instance_commands.os, "execvp", lambda *args: pytest.fail("--print must not exec"))
+
+    for target in ("trainer", "RAIN"):
+        result = CliRunner().invoke(main, ["instance", "ssh", target, "--print"])
+        assert result.exit_code == 0, result.output
+        assert "ssh -p 35677 root@connect.westd.seetacloud.com" in result.output
+
+
+def test_ssh_ambiguous_target_lists_every_candidate(home: Path, monkeypatch) -> None:
+    """A substring matching two instances fails with both candidates listed."""
+    _seed_token()
+    ambiguous = [
+        dict(INSTANCES[0], uuid="u1", name="trainer"),
+        dict(INSTANCES[0], uuid="u2", name="training"),
+    ]
+    _patch_instances(monkeypatch, ambiguous)
+
+    result = CliRunner().invoke(main, ["instance", "ssh", "train", "--print"])
+
+    assert result.exit_code == 1
+    assert "ambiguous" in result.output.lower()
+    assert "u1 (trainer) [running]" in result.output
+    assert "u2 (training) [running]" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_ssh_refuses_a_stopped_instance(home: Path, monkeypatch) -> None:
+    """A non-running instance names its status and the power-on command."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+
+    result = CliRunner().invoke(main, ["instance", "ssh", "trainer", "--print"])
+
+    assert result.exit_code == 1
+    assert "shutdown" in result.output
+    assert f"autodl instance power-on {INSTANCES[1]['uuid']}" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_ssh_rejects_missing_or_unparseable_ssh_command(home: Path, monkeypatch) -> None:
+    """An instance without a usable ssh_command is a clean error."""
+    _seed_token()
+
+    for command in ("", "mosh root@connect.nmb2.seetacloud.com"):
+        _patch_instances(monkeypatch, [dict(INSTANCES[0], ssh_command=command)])
+        result = CliRunner().invoke(main, ["instance", "ssh", SSH_INSTANCE_UUID, "--print"])
+        assert result.exit_code == 1
+        assert "no usable ssh_command" in result.output
+        assert "Traceback" not in result.output
+
+
+def test_ssh_exec_records_exact_argv(home: Path, monkeypatch, tmp_path: Path) -> None:
+    """Options, identity, destination, and remote command reach execvp in order."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+    key = tmp_path / "id_ed25519"
+    key.write_text("private key")
+    recorded: dict[str, object] = {}
+
+    def fake_execvp(file: str, args: list[str]) -> None:
+        recorded["file"] = file
+        recorded["args"] = args
+
+    monkeypatch.setattr(instance_commands.os, "execvp", fake_execvp)
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "instance",
+            "ssh",
+            SSH_INSTANCE_UUID,
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-i",
+            str(key),
+            "--command",
+            "echo hello",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert recorded["file"] == "ssh"
+    assert recorded["args"] == [
+        "ssh",
+        "StrictHostKeyChecking=no",
+        "UserKnownHostsFile=/dev/null",
+        "-p",
+        "39684",
+        "-i",
+        str(key),
+        "root@connect.nmb2.seetacloud.com",
+        "echo hello",
+    ]
+
+
+def test_ssh_missing_executable_is_a_clean_error(home: Path, monkeypatch) -> None:
+    """A missing ssh binary exits 1 without a traceback."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+
+    def missing_execvp(file: str, args: list[str]) -> None:
+        raise FileNotFoundError(file)
+
+    monkeypatch.setattr(instance_commands.os, "execvp", missing_execvp)
+
+    result = CliRunner().invoke(main, ["instance", "ssh", SSH_INSTANCE_UUID])
+
+    assert result.exit_code == 1
+    assert "ssh executable not found" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_ssh_config_stdout_has_markers_and_sorted_aliases(home: Path, monkeypatch) -> None:
+    """The default output renders marker-delimited blocks sorted by alias."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+
+    result = CliRunner().invoke(main, ["instance", "ssh-config"])
+
+    assert result.exit_code == 0, result.output
+    assert instance_commands.SSH_CONFIG_BEGIN in result.output
+    assert instance_commands.SSH_CONFIG_END in result.output
+    assert "Host autodl-uuid-cs1a2b3c" in result.output
+    assert "Host autodl-trainer" in result.output
+    assert "HostName connect.nmb2.seetacloud.com" in result.output
+    assert "Port 39684" in result.output
+    assert "User root" in result.output
+    assert "# instance: cs1a2b3c4d5e6f7g8h running" in result.output
+    assert "# instance: cs9z8y7x6w5v4u3t2s shutdown" in result.output
+    assert result.output.index("Host autodl-trainer") < result.output.index("Host autodl-uuid-cs1a2b3c")
+    assert TOKEN not in result.output
+
+
+def test_ssh_config_alias_collision_appends_uuid(home: Path, monkeypatch) -> None:
+    """Two names sanitising to the same slug get distinct aliases."""
+    _seed_token()
+    collision = [
+        dict(INSTANCES[0], uuid="aaaa1111bbbb", name="my box", status="running"),
+        dict(INSTANCES[1], uuid="cccc2222dddd", name="my-box", status="running"),
+    ]
+    _patch_instances(monkeypatch, collision)
+
+    result = CliRunner().invoke(main, ["instance", "ssh-config"])
+
+    assert result.exit_code == 0, result.output
+    assert "Host autodl-my-box\n" in result.output
+    assert "Host autodl-my-box-cccc2222" in result.output
+    assert "Host autodl-my-box-aaaa1111" not in result.output
+
+
+def test_ssh_config_named_target_selects_only_that_instance(home: Path, monkeypatch) -> None:
+    """Named targets are resolved and limit the rendered blocks."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+
+    result = CliRunner().invoke(main, ["instance", "ssh-config", "trainer"])
+
+    assert result.exit_code == 0, result.output
+    assert "Host autodl-trainer" in result.output
+    assert "autodl-uuid-cs1a2b3c" not in result.output
+
+
+def test_ssh_config_named_unparseable_target_is_an_error(home: Path, monkeypatch) -> None:
+    """A named target without a usable ssh_command fails cleanly."""
+    _seed_token()
+    _patch_instances(monkeypatch, [dict(INSTANCES[0], ssh_command="mosh root@example.com")])
+
+    result = CliRunner().invoke(main, ["instance", "ssh-config", SSH_INSTANCE_UUID])
+
+    assert result.exit_code == 1
+    assert "no usable ssh_command" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_ssh_config_all_mode_skips_unparseable_instances(home: Path, monkeypatch) -> None:
+    """Without targets, unparseable entries are skipped rather than failures."""
+    _seed_token()
+    instances = [
+        INSTANCES[0],
+        dict(INSTANCES[1], uuid="bad-uuid", name="bad", ssh_command="mosh root@example.com"),
+    ]
+    _patch_instances(monkeypatch, instances)
+
+    result = CliRunner().invoke(main, ["instance", "ssh-config"])
+
+    assert result.exit_code == 0, result.output
+    assert "Host autodl-uuid-cs1a2b3c" in result.output
+    assert "bad-uuid" not in result.output
+
+
+def test_ssh_config_json_lists_entries(home: Path, monkeypatch) -> None:
+    """The root ``--json`` switch emits one record per included instance."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+
+    result = CliRunner().invoke(main, ["--json", "instance", "ssh-config"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    by_alias = {entry["alias"]: entry for entry in payload}
+    assert by_alias["autodl-uuid-cs1a2b3c"] == {
+        "uuid": "cs1a2b3c4d5e6f7g8h",
+        "name": "",
+        "alias": "autodl-uuid-cs1a2b3c",
+        "host": "connect.nmb2.seetacloud.com",
+        "port": 39684,
+        "user": "root",
+        "status": "running",
+    }
+    assert by_alias["autodl-trainer"]["uuid"] == "cs9z8y7x6w5v4u3t2s"
+    assert by_alias["autodl-trainer"]["status"] == "shutdown"
+
+
+def test_ssh_config_write_creates_a_0600_file(home: Path, monkeypatch, tmp_path: Path) -> None:
+    """``--write`` creates the file and reports how many entries were written."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+    path = tmp_path / "ssh_config"
+
+    result = CliRunner().invoke(main, ["instance", "ssh-config", "--write", str(path)])
+
+    assert result.exit_code == 0, result.output
+    assert str(path) in result.output
+    content = path.read_text(encoding="utf-8")
+    assert instance_commands.SSH_CONFIG_BEGIN in content
+    assert instance_commands.SSH_CONFIG_END in content
+    assert "Host autodl-trainer" in content
+    assert (path.stat().st_mode & 0o777) == 0o600
+
+
+def test_ssh_config_write_replaces_only_the_managed_block(home: Path, monkeypatch, tmp_path: Path) -> None:
+    """Surrounding content survives repeated runs and the stale block is gone."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+    path = tmp_path / "ssh_config"
+    path.write_text(
+        "# user header\n"
+        "Host personal\n"
+        "    HostName example.org\n"
+        "\n"
+        f"{instance_commands.SSH_CONFIG_BEGIN}\n"
+        "Host stale\n"
+        "    HostName old.example.org\n"
+        f"{instance_commands.SSH_CONFIG_END}\n"
+        "\n"
+        "# user footer\n",
+        encoding="utf-8",
+    )
+
+    first = CliRunner().invoke(main, ["--json", "instance", "ssh-config", "--write", str(path)])
+    second = CliRunner().invoke(main, ["--json", "instance", "ssh-config", "--write", str(path)])
+
+    assert first.exit_code == 0, first.output
+    assert second.exit_code == 0, second.output
+    content = path.read_text(encoding="utf-8")
+    assert content.startswith("# user header\nHost personal\n    HostName example.org\n\n")
+    assert content.endswith("\n# user footer\n")
+    assert "Host stale" not in content
+    assert "Host autodl-trainer" in content
+    assert content.count(instance_commands.SSH_CONFIG_BEGIN) == 1
+    assert content.count(instance_commands.SSH_CONFIG_END) == 1
+
+
+def test_ssh_config_write_appends_without_markers(home: Path, monkeypatch, tmp_path: Path) -> None:
+    """A file without markers keeps its content and gains a managed block."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+    path = tmp_path / "ssh_config"
+    path.write_text("# my existing config", encoding="utf-8")
+
+    result = CliRunner().invoke(main, ["instance", "ssh-config", "--write", str(path)])
+
+    assert result.exit_code == 0, result.output
+    content = path.read_text(encoding="utf-8")
+    assert content.startswith("# my existing config\n\n")
+    assert instance_commands.SSH_CONFIG_BEGIN in content
+    assert content.endswith("\n")
+
+
+def test_ssh_config_write_missing_parent_is_a_clean_error(home: Path, monkeypatch, tmp_path: Path) -> None:
+    """A missing parent directory exits 1 without a traceback."""
+    _seed_token()
+    _patch_instances(monkeypatch, INSTANCES)
+    path = tmp_path / "missing" / "ssh_config"
+
+    result = CliRunner().invoke(main, ["instance", "ssh-config", "--write", str(path)])
+
+    assert result.exit_code == 1
+    assert "does not exist" in result.output
+    assert "Traceback" not in result.output

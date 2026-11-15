@@ -2213,3 +2213,70 @@ def test_wait_for_instance_rejects_a_blank_uuid(instance_id: str) -> None:
     with AutoDLClient(TOKEN, transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(ValueError, match="instance_id must not be empty"):
             instance_handler.wait_for_instance(client, instance_id)
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (
+            "ssh -p 39684 root@connect.nmb2.seetacloud.com",
+            {"host": "connect.nmb2.seetacloud.com", "port": 39684, "user": "root"},
+        ),
+        ("ssh root@example.com", {"host": "example.com", "port": 22, "user": "root"}),
+        ("ssh -p2222 root@example.com", {"host": "example.com", "port": 2222, "user": "root"}),
+        ("ssh --port 2200 root@example.com", {"host": "example.com", "port": 2200, "user": "root"}),
+        ("ssh --port=2201 root@example.com", {"host": "example.com", "port": 2201, "user": "root"}),
+        ("ssh -l alice -p 2222 example.com", {"host": "example.com", "port": 2222, "user": "alice"}),
+        ("ssh --user bob example.com", {"host": "example.com", "port": 22, "user": "bob"}),
+        ("ssh --user=bob example.com", {"host": "example.com", "port": 22, "user": "bob"}),
+        (
+            "/usr/bin/ssh -p 22 root@example.com",
+            {"host": "example.com", "port": 22, "user": "root"},
+        ),
+        (
+            "ssh -o StrictHostKeyChecking=no -p 22 root@example.com",
+            {"host": "example.com", "port": 22, "user": "root"},
+        ),
+    ],
+)
+def test_ssh_connection_parses_supported_forms(command: str, expected: dict[str, object]) -> None:
+    """Port, user, and host are extracted from every supported ssh form."""
+    assert instance_handler.ssh_connection({"ssh_command": command}) == expected
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ssh -p 0 root@example.com",
+        "ssh -p 65536 root@example.com",
+        "ssh -p not-a-port root@example.com",
+        "ssh -p2222a root@example.com",
+        "ssh -p root@example.com",
+        "mosh root@example.com",
+        "scp -p 22 root@example.com",
+        "ssh example.com",
+        "ssh -l root -p",
+        'ssh "unterminated',
+        "ssh -- -root@example.com",
+        "ssh -p 22 -host",
+        "ssh -p 22 -l",
+    ],
+)
+def test_ssh_connection_rejects_unparseable_commands(command: str) -> None:
+    """Non-ssh programs, bad ports, and missing users or destinations yield ``None``."""
+    assert instance_handler.ssh_connection({"ssh_command": command}) is None
+
+
+@pytest.mark.parametrize(
+    "instance",
+    [
+        {},
+        {"ssh_command": None},
+        {"ssh_command": 123},
+        {"ssh_command": ""},
+        {"ssh_command": "   "},
+    ],
+)
+def test_ssh_connection_returns_none_without_a_usable_command(instance: dict[str, object]) -> None:
+    """A missing, blank, or non-string ``ssh_command`` yields ``None``."""
+    assert instance_handler.ssh_connection(instance) is None

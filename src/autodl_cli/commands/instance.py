@@ -25,13 +25,20 @@ the instance and its data disk. ``save-image`` posts to
 ``cancel-shutdown`` post to ``POST /api/v1/instance/timed/shutdown`` to set,
 modify, or clear an automatic shutdown time. ``wait`` polls the instance list
 until a target status is reached, and ``power-on``, ``create``, ``clone``, and
-``save-image`` can wait the same way behind ``--wait``.
+``save-image`` can wait the same way behind ``--wait``. ``ssh`` resolves a
+target instance, checks that it is running, and replaces the process with an
+interactive ssh session; ``ssh-config`` renders ``Host`` blocks for one or more
+instances and can update a managed marker region in ``~/.ssh/config``.
 """
 
 from __future__ import annotations
 
+import os
 import re
+import shlex
+import tempfile
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import click
 
@@ -47,6 +54,16 @@ _AT_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]
 
 #: Accepted ``--in`` shape: one or more ``d``/``h``/``m``/``s`` components.
 _DURATION_PATTERN = re.compile(r"^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$")
+
+#: Markers delimiting the managed region in an ssh_config file.
+SSH_CONFIG_BEGIN = "# >>> autodl-cli managed block >>>"
+SSH_CONFIG_END = "# <<< autodl-cli managed block <<<"
+
+#: Default prefix for generated ``Host`` aliases.
+DEFAULT_SSH_ALIAS_PREFIX = "autodl"
+
+#: Maximum length of the name-derived part of a ``Host`` alias.
+SSH_ALIAS_SLUG_LIMIT = 40
 
 
 def _now_beijing() -> datetime:
@@ -173,6 +190,322 @@ def _render_wait_event(event: dict[str, object]) -> None:
         output.success(f"Image {event.get('name', '')!r} finished saving (ID {event.get('image_id', '')}).")
 
 
+def _instance_label(instance: dict[str, object]) -> str:
+    """Format an instance as ``uuid (name) [status]`` for candidate listings.
+
+    :param instance: One instance mapping from the list endpoint.
+    :returns: The identifier, with the name and status omitted when missing.
+    """
+    uuid = instance.get("uuid")
+    label = uuid if isinstance(uuid, str) and uuid else "<unknown>"
+    name = instance.get("name")
+    if isinstance(name, str) and name:
+        label = f"{label} ({name})"
+    status = instance.get("status")
+    if isinstance(status, str) and status:
+        label = f"{label} [{status}]"
+    return label
+
+
+def _instance_matches(instance: dict[str, object], needle: str) -> bool:
+    """Check whether the UUID or name contains a case-folded substring.
+
+    :param instance: One instance mapping from the list endpoint.
+    :param needle: Case-folded search text.
+    :returns: Whether either identifier field contains the text.
+    """
+    for field in ("uuid", "name"):
+        value = instance.get(field)
+        if isinstance(value, str) and needle in value.casefold():
+            return True
+    return False
+
+
+def _raise_ambiguous(target: str, matches: list[dict[str, object]]) -> None:
+    """Fail with a candidate list for an ambiguous target.
+
+    :param target: The user-supplied target text.
+    :param matches: Every instance the target matched.
+    :raises click.ClickException: Always, listing the candidates.
+    """
+    candidates = "\n".join(f"  {_instance_label(instance)}" for instance in matches)
+    raise click.ClickException(f"TARGET {target!r} is ambiguous; matches:\n{candidates}")
+
+
+def _resolve_instance(instances: list[dict[str, object]], target: str) -> dict[str, object]:
+    """Resolve a target to one instance.
+
+    The target is matched by exact UUID first, then by exact name, and finally
+    as a unique case-insensitive substring of either field.
+
+    :param instances: Every instance returned by the list endpoint.
+    :param target: UUID, name, or unique substring chosen by the user.
+    :returns: The matching instance mapping.
+    :raises click.ClickException: When the target is blank, matches nothing, or
+        matches more than one instance.
+    """
+    query = target.strip()
+    if not query:
+        raise click.ClickException("TARGET must not be empty.")
+
+    for field in ("uuid", "name"):
+        exact = [
+            instance for instance in instances if isinstance(instance.get(field), str) and instance.get(field) == query
+        ]
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            _raise_ambiguous(query, exact)
+
+    needle = query.casefold()
+    matches = [instance for instance in instances if _instance_matches(instance, needle)]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise click.ClickException(f"No instance matches TARGET {query!r}.")
+    _raise_ambiguous(query, matches)
+
+
+def _require_running(instance: dict[str, object]) -> None:
+    """Ensure an instance reports the exact ``running`` status.
+
+    :param instance: The resolved instance mapping.
+    :raises click.ClickException: When the instance is in any other status,
+        naming that status and the power-on command.
+    """
+    status = instance.get("status")
+    if status == "running":
+        return
+    uuid = instance.get("uuid")
+    uuid_text = uuid if isinstance(uuid, str) and uuid else "<unknown>"
+    actual = status if isinstance(status, str) and status else "unknown"
+    raise click.ClickException(
+        f"Instance {uuid_text} is not running (status: {actual!r}). "
+        f"Start it with `autodl instance power-on {uuid_text}`."
+    )
+
+
+def _ssh_argv(
+    connection: dict[str, object],
+    ssh_options: tuple[str, ...],
+    identity: Path | None,
+    remote_command: str | None,
+) -> list[str]:
+    """Build the ssh argument vector.
+
+    :param connection: Parsed connection mapping from
+        :func:`autodl_cli.handlers.instance.ssh_connection`.
+    :param ssh_options: Extra ``-o`` options, in the order given.
+    :param identity: Private-key path from ``--identity``, or ``None``.
+    :param remote_command: Remote command from ``--command``, or ``None``.
+    :returns: The argv list passed to ssh.
+    """
+    host = str(connection["host"])
+    user = str(connection["user"])
+    port = str(connection["port"])
+    return [
+        "ssh",
+        *ssh_options,
+        "-p",
+        port,
+        *(["-i", str(identity)] if identity is not None else []),
+        f"{user}@{host}",
+        *([remote_command] if remote_command else []),
+    ]
+
+
+def _alias_slug(instance: dict[str, object]) -> str:
+    """Derive a filesystem-safe slug for an instance's ``Host`` alias.
+
+    The name is used when set, otherwise ``uuid-<first eight characters>``.
+    Characters outside ``[A-Za-z0-9._-]`` collapse to ``-``, leading and
+    trailing hyphens are stripped, and the result is capped at
+    :data:`SSH_ALIAS_SLUG_LIMIT` characters.
+
+    :param instance: One instance mapping from the list endpoint.
+    :returns: The sanitised slug, never empty.
+    """
+    uuid = instance.get("uuid")
+    uuid_text = uuid if isinstance(uuid, str) else ""
+    name = instance.get("name")
+    base = name.strip() if isinstance(name, str) and name.strip() else f"uuid-{uuid_text[:8]}"
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip("-")[:SSH_ALIAS_SLUG_LIMIT]
+    if not slug:
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", f"uuid-{uuid_text[:8]}").strip("-")
+    return slug or "instance"
+
+
+def _unique_alias(prefix: str, slug: str, uuid: str, used: set[str]) -> str:
+    """Pick an unused ``Host`` alias.
+
+    The name-derived alias is preferred. A collision appends the first eight
+    UUID characters; a second collision uses the full UUID.
+
+    :param prefix: Alias prefix, conventionally ``autodl``.
+    :param slug: Sanitised name-derived slug.
+    :param uuid: Instance UUID.
+    :param used: Aliases already assigned; updated in place.
+    :returns: An alias that was not already used.
+    """
+    candidates = (
+        f"{prefix}-{slug}",
+        f"{prefix}-{slug}-{uuid[:8]}",
+        f"{prefix}-{uuid}",
+    )
+    for candidate in candidates:
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+
+    index = 2
+    while f"{candidates[-1]}-{index}" in used:
+        index += 1
+    alias = f"{candidates[-1]}-{index}"
+    used.add(alias)
+    return alias
+
+
+def _build_ssh_config_entries(
+    instances: list[dict[str, object]],
+    targets: tuple[str, ...],
+    prefix: str,
+) -> list[dict[str, object]]:
+    """Build the JSON/config record for each selected instance.
+
+    Without ``targets`` every instance whose ``ssh_command`` parses is used and
+    unparseable ones are skipped. With ``targets`` each target is resolved and
+    an unparseable one is an error.
+
+    :param instances: Every instance returned by the list endpoint.
+    :param targets: User-supplied targets; empty means every instance.
+    :param prefix: Alias prefix.
+    :returns: One mapping with ``uuid``, ``name``, ``alias``, ``host``,
+        ``port``, ``user``, and ``status`` per selected instance.
+    :raises click.ClickException: When a named target cannot be resolved or
+        has no usable ``ssh_command``.
+    """
+    if targets:
+        selected: list[dict[str, object]] = []
+        seen: set[str] = set()
+        for target in targets:
+            instance = _resolve_instance(instances, target)
+            uuid = instance.get("uuid")
+            key = uuid if isinstance(uuid, str) and uuid else _instance_label(instance)
+            if key in seen:
+                continue
+            seen.add(key)
+            if instance_handler.ssh_connection(instance) is None:
+                raise click.ClickException(f"Instance {_instance_label(instance)} has no usable ssh_command.")
+            selected.append(instance)
+    else:
+        selected = [instance for instance in instances if instance_handler.ssh_connection(instance) is not None]
+
+    used: set[str] = set()
+    entries: list[dict[str, object]] = []
+    for instance in selected:
+        connection = instance_handler.ssh_connection(instance)
+        if connection is None:
+            continue
+        uuid = instance.get("uuid")
+        uuid_text = uuid if isinstance(uuid, str) else ""
+        name = instance.get("name")
+        name_text = name if isinstance(name, str) else ""
+        status = instance.get("status")
+        status_text = status if isinstance(status, str) and status else "unknown"
+        entries.append(
+            {
+                "uuid": uuid_text,
+                "name": name_text,
+                "alias": _unique_alias(prefix, _alias_slug(instance), uuid_text, used),
+                "host": str(connection["host"]),
+                "port": connection["port"],
+                "user": str(connection["user"]),
+                "status": status_text,
+            }
+        )
+    return entries
+
+
+def _format_ssh_config_blocks(entries: list[dict[str, object]]) -> str:
+    """Render entries as one marker-delimited managed region.
+
+    Each instance contributes a ``Host`` stanza; stanzas are sorted by alias
+    and separated by one blank line, and the whole region is wrapped in the
+    begin/end markers.
+
+    :param entries: Records from :func:`_build_ssh_config_entries`.
+    :returns: The managed-block text, without a trailing newline, or an empty
+        string when there are no entries.
+    """
+    if not entries:
+        return ""
+
+    stanzas: list[str] = []
+    for entry in sorted(entries, key=lambda item: str(item["alias"])):
+        stanzas.append(
+            "\n".join(
+                (
+                    f"Host {entry['alias']}",
+                    f"    HostName {entry['host']}",
+                    f"    Port {entry['port']}",
+                    f"    User {entry['user']}",
+                    f"    # instance: {entry['uuid']} {entry['status']}",
+                )
+            )
+        )
+    return "\n\n".join((SSH_CONFIG_BEGIN, "\n\n".join(stanzas), SSH_CONFIG_END))
+
+
+def _write_ssh_config(path: Path, block_text: str) -> None:
+    """Write or update the managed block in an ssh_config file.
+
+    When the first begin and end markers are present, only the text between
+    them (inclusive) is replaced, so anything outside the managed region is
+    preserved byte for byte. Otherwise the block is appended after the existing
+    content, with trailing newlines normalised.
+
+    :param path: Destination ssh_config file.
+    :param block_text: New managed-block text.
+    :raises click.ClickException: When the parent directory is missing or the
+        file cannot be read or written.
+    """
+    parent = path.parent
+    if not parent.is_dir():
+        raise click.ClickException(f"Directory {parent} does not exist.")
+
+    try:
+        existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    except OSError as exc:
+        raise click.ClickException(f"Could not read {path}: {exc}") from exc
+
+    begin = existing.find(SSH_CONFIG_BEGIN)
+    end = existing.find(SSH_CONFIG_END, begin + len(SSH_CONFIG_BEGIN)) if begin >= 0 else -1
+    if begin >= 0 and end >= 0:
+        end += len(SSH_CONFIG_END)
+        content = existing[:begin] + block_text + existing[end:]
+    elif not existing:
+        content = f"{block_text}\n"
+    else:
+        content = existing.rstrip("\n") + "\n\n" + block_text + "\n"
+
+    temp_name: str | None = None
+    try:
+        fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(temp_name, 0o600)
+        os.replace(temp_name, path)
+        temp_name = None
+    except OSError as exc:
+        raise click.ClickException(f"Could not write {path}: {exc}") from exc
+    finally:
+        if temp_name is not None:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+
+
 @click.group(help="Manage AutoDL container instances.")
 def instance() -> None:
     """Manage AutoDL container instances."""
@@ -285,6 +618,181 @@ def detail_command(ctx: click.Context, instance_uuid: str) -> None:
         return
 
     output.render_instance_detail(detail, instance_uuid=instance_uuid)
+
+
+@instance.command(
+    "ssh",
+    help="Open an SSH session to a running instance; ssh prompts for the password.",
+)
+@click.argument("target")
+@click.option(
+    "--command",
+    "remote_command",
+    default=None,
+    metavar="TEXT",
+    help="Command to run on the remote host instead of an interactive shell.",
+)
+@click.option(
+    "-o",
+    "--ssh-option",
+    "ssh_options",
+    multiple=True,
+    metavar="OPTION",
+    help="Extra ssh option passed through verbatim (repeatable).",
+)
+@click.option(
+    "-i",
+    "--identity",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Private key file to use.",
+)
+@click.option("--print", "print_only", is_flag=True, help="Print the ssh command instead of running it.")
+@click.pass_context
+def ssh_command(
+    ctx: click.Context,
+    target: str,
+    remote_command: str | None,
+    ssh_options: tuple[str, ...],
+    identity: Path | None,
+    print_only: bool,
+) -> None:
+    """Open an SSH session to a running instance.
+
+    TARGET may be an exact UUID, an exact name, or a unique case-insensitive
+    substring of either. The instance must report the ``running`` status.
+    The AutoDL API exposes no SSH password, so ssh prompts for it interactively.
+    ``--print`` shows the command instead of executing it.
+
+    :param ctx: Click context; ``ctx.obj["json"]`` selects JSON output.
+    :param target: Instance UUID, name, or unique substring.
+    :param remote_command: Command to run remotely instead of a shell.
+    :param ssh_options: Extra ``-o`` options, in the order given.
+    :param identity: Private-key path from ``--identity``.
+    :param print_only: Whether to print the command instead of executing it.
+    :raises click.ClickException: When the target cannot be resolved, the
+        instance is not running, its ``ssh_command`` cannot be parsed, no token
+        is configured, the API call fails, or the ssh executable is missing.
+    """
+    config = load_config()
+    token = require_token(config)
+    as_json = bool(ctx.obj and ctx.obj.get("json"))
+
+    try:
+        with build_client(token, config) as client:
+            instances = instance_handler.list_instances(client)
+    except AutoDLError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    instance = _resolve_instance(instances, target)
+    _require_running(instance)
+    connection = instance_handler.ssh_connection(instance)
+    if connection is None:
+        raise click.ClickException(f"Instance {_instance_label(instance)} has no usable ssh_command.")
+
+    argv = _ssh_argv(connection, ssh_options, identity, remote_command)
+
+    if as_json:
+        name = instance.get("name")
+        status = instance.get("status")
+        output.render_json(
+            {
+                "uuid": instance.get("uuid"),
+                "name": name if isinstance(name, str) else "",
+                "status": status if isinstance(status, str) else "",
+                "host": str(connection["host"]),
+                "port": connection["port"],
+                "user": str(connection["user"]),
+                "command": shlex.join(argv),
+            }
+        )
+        return
+
+    if print_only:
+        output.render_ssh_invocation(shlex.join(argv))
+        return
+
+    try:
+        os.execvp(argv[0], argv)
+    except (FileNotFoundError, PermissionError) as exc:
+        raise click.ClickException(
+            "ssh executable not found; install OpenSSH or use --print to show the command."
+        ) from exc
+
+
+@instance.command("ssh-config", help="Print ssh_config entries for instances, or update a config file.")
+@click.argument("targets", nargs=-1)
+@click.option(
+    "--write",
+    "write_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    metavar="PATH",
+    help="Update the managed block in this ssh_config file instead of printing.",
+)
+@click.option(
+    "--prefix",
+    default=DEFAULT_SSH_ALIAS_PREFIX,
+    show_default=True,
+    help="Prefix for generated Host aliases.",
+)
+@click.pass_context
+def ssh_config_command(
+    ctx: click.Context,
+    targets: tuple[str, ...],
+    write_path: Path | None,
+    prefix: str,
+) -> None:
+    """Render ``Host`` blocks for one or more instances.
+
+    Without TARGETs every instance whose ``ssh_command`` parses is included;
+    unparseable entries are skipped. Each named TARGET is resolved like
+    ``instance ssh``, and an unparseable one is an error.
+
+    ``--write`` replaces the region between the first managed-block markers in
+    PATH, or appends a block when no markers are present. Everything outside
+    the markers is preserved, and the file is written atomically with mode
+    0600.
+
+    :param ctx: Click context; ``ctx.obj["json"]`` selects JSON output.
+    :param targets: Instance UUIDs, names, or unique substrings.
+    :param write_path: ssh_config file to update, or ``None`` to print.
+    :param prefix: Prefix for generated Host aliases.
+    :raises click.ClickException: When a target cannot be resolved or parsed,
+        no token is configured, the API call fails, or the file cannot be read
+        or written.
+    """
+    config = load_config()
+    token = require_token(config)
+    as_json = bool(ctx.obj and ctx.obj.get("json"))
+    alias_prefix = prefix.strip() or DEFAULT_SSH_ALIAS_PREFIX
+
+    try:
+        with build_client(token, config) as client:
+            instances = instance_handler.list_instances(client)
+    except AutoDLError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    entries = _build_ssh_config_entries(instances, targets, alias_prefix)
+    block_text = _format_ssh_config_blocks(entries)
+
+    if write_path is not None:
+        _write_ssh_config(write_path, block_text)
+        if as_json:
+            output.render_json(entries)
+            return
+        output.success(f"Wrote {len(entries)} instance(s) to {write_path}.")
+        return
+
+    if as_json:
+        output.render_json(entries)
+        return
+
+    if not entries:
+        output.info("No instances with a usable ssh_command found.")
+        return
+
+    output.render_ssh_config(block_text)
 
 
 @instance.command("wait", help="Wait for an instance to reach a status.")

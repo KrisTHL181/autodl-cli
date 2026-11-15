@@ -63,10 +63,17 @@ response's ``data`` is the new instance UUID string.
 Waiting for an instance sends no write request: :func:`wait_for_instance` polls
 the instance list until the instance reaches ``running`` (including the CPU-only
 ``cpu`` mode), ``shutdown``, or ``released``.
+
+Each instance-list entry also carries an ``ssh_command`` string such as
+``ssh -p 39684 root@connect.nmb2.seetacloud.com``. :func:`ssh_connection` parses
+that advisory string into the host, port, and user the CLI needs to build its own
+ssh invocation. It is pure: malformed or incomplete commands yield ``None``
+rather than raising.
 """
 
 from __future__ import annotations
 
+import shlex
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
@@ -77,7 +84,7 @@ from autodl_cli.handlers._common import require_success, require_success_any
 from autodl_cli.money import PRICE_FIELDS, to_yuan
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Mapping
 
     from autodl_cli.client import AutoDLClient
 
@@ -324,6 +331,88 @@ def get_instance(client: AutoDLClient, instance_id: str) -> dict[str, object]:
         params={"instance_uuid": instance_id},
     )
     return _with_yuan_prices(require_success(payload, action="instance detail"))
+
+
+def ssh_connection(instance: Mapping[str, object]) -> dict[str, object] | None:
+    """Parse an instance's ``ssh_command`` into connection details.
+
+    The list endpoint reports an advisory command such as
+    ``ssh -p 39684 root@connect.nmb2.seetacloud.com``. This function extracts
+    the pieces the CLI needs to build its own invocation. The port comes from
+    ``-p PORT``, ``--port PORT``, or the combined ``-pPORT`` and defaults to
+    22. The user comes from ``-l USER``/``--user USER`` or from the
+    ``user@host`` destination. The host is the part of the last non-option
+    token after its final ``@``.
+
+    Malformed input is not an error: a missing, blank, or non-string
+    ``ssh_command``, an unparsable shell string, a non-``ssh`` program, an
+    invalid port, an option-looking destination, or a missing user all yield
+    ``None``.
+
+    :param instance: One instance mapping from the list endpoint.
+    :returns: A mapping with ``host``, ``port``, and ``user``, or ``None`` when
+        the command cannot be parsed into a usable connection.
+    """
+    command = instance.get("ssh_command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    if not tokens or tokens[0].rsplit("/", 1)[-1] != "ssh":
+        return None
+
+    port = 22
+    user = ""
+    destination: str | None = None
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token in ("-p", "--port"):
+            index += 1
+            if index >= len(tokens):
+                return None
+            try:
+                port = int(tokens[index])
+            except ValueError:
+                return None
+        elif token.startswith("--port="):
+            try:
+                port = int(token.partition("=")[2])
+            except ValueError:
+                return None
+        elif token.startswith("-p") and len(token) > 2:
+            try:
+                port = int(token[2:])
+            except ValueError:
+                return None
+        elif token in ("-l", "--user"):
+            index += 1
+            if index >= len(tokens):
+                return None
+            user = tokens[index]
+        elif token.startswith("--user="):
+            user = token.partition("=")[2]
+        elif not token.startswith("-"):
+            destination = token
+        index += 1
+
+    if port < 1 or port > 65535:
+        return None
+    if destination is None or destination.startswith("-"):
+        return None
+
+    host = destination.rsplit("@", 1)[-1]
+    if not user:
+        candidate_user, separator, _ = destination.rpartition("@")
+        if not separator:
+            return None
+        user = candidate_user
+    if not user or not host:
+        return None
+
+    return {"host": host, "port": port, "user": user}
 
 
 def create_instance(

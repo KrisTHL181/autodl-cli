@@ -108,6 +108,28 @@ def render_curl(command: str) -> None:
     print(command)
 
 
+def render_ssh_invocation(command: str) -> None:
+    """Print an ssh command verbatim.
+
+    Markup, highlighting, and soft wrapping are disabled so the command can be
+    copied and pasted exactly as shown.
+
+    :param command: Shell command to display.
+    """
+    console.print(command, markup=False, highlight=False, soft_wrap=True)
+
+
+def render_ssh_config(text: str) -> None:
+    """Print generated ``ssh_config`` block text verbatim.
+
+    Markup, highlighting, and soft wrapping are disabled so the block can be
+    copied into a configuration file exactly as shown.
+
+    :param text: Managed-block text to display.
+    """
+    console.print(text, markup=False, highlight=False, soft_wrap=True)
+
+
 def render_http_response(
     *,
     status: int,

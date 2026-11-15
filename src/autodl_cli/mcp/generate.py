@@ -22,10 +22,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-#: ``auth paste`` reads credentials from stdin, and the MCP child runs with
-#: ``stdin=/dev/null``, so it can never work; it is excluded from typed tools and
-#: refused by ``autodl_run``.
-EXCLUDED_PATHS: frozenset[tuple[str, ...]] = frozenset({("auth", "paste")})
+#: Commands that cannot work over MCP. ``auth paste`` reads credentials from
+#: stdin, and the MCP child runs with ``stdin=/dev/null``. ``instance ssh``
+#: replaces the process with an interactive ssh session, which would hang the
+#: MCP child. Both are excluded from typed tools and refused by ``autodl_run``.
+#: ``instance ssh-config`` only prints text and stays exposed.
+EXCLUDED_PATHS: frozenset[tuple[str, ...]] = frozenset({("auth", "paste"), ("instance", "ssh")})
 
 
 def _load_cli() -> click.Group | None:
