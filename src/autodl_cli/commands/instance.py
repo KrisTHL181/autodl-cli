@@ -9,7 +9,7 @@ can resolve a machine from ``--region``/``--gpu`` first. ``clone`` inherits the
 source instance's image and GPU count and posts
 ``POST /api/v1/order/instance/clone/payg``, resolving the target machine the
 same way. ``power-on`` and
-``power-off`` post to
+``power-off`` (also registered as ``shutdown``) post to
 ``POST /api/v1/instance/power_on`` and ``POST /api/v1/instance/power_off``,
 which report success with a null ``data`` payload; ``power-on --non-gpu``
 starts the instance in CPU-only mode. ``reset`` posts to
@@ -1060,6 +1060,11 @@ def power_off_command(ctx: click.Context, instance_uuid: str) -> None:
         return
 
     output.success(f"Power-off requested for instance {result['instance_uuid']}.")
+
+
+#: ``shutdown`` is an alias for ``power-off``. Click registers the same command
+#: object under a second name without touching the original one.
+instance.add_command(power_off_command, "shutdown")
 
 
 @instance.command("schedule-shutdown", help="Schedule an automatic shutdown at a given time.")

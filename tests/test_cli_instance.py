@@ -688,6 +688,40 @@ def test_power_off_api_failure_is_a_clean_click_exception(home: Path, monkeypatc
     assert "Traceback" not in result.output
 
 
+def test_shutdown_is_an_alias_for_power_off(home: Path, monkeypatch) -> None:
+    """``instance shutdown`` runs the same handler as ``instance power-off``."""
+    _seed_token()
+    captured: dict[str, object] = {}
+    record = {"instance_uuid": INSTANCE_UUID, "powered_off": True}
+
+    def fake_power_off(client, instance_id):
+        captured["instance_id"] = instance_id
+        return record
+
+    monkeypatch.setattr(instance_commands.instance_handler, "power_off", fake_power_off)
+
+    result = CliRunner().invoke(main, ["--json", "instance", "shutdown", INSTANCE_UUID])
+
+    assert result.exit_code == 0, result.output
+    assert captured == {"instance_id": INSTANCE_UUID}
+    assert json.loads(result.output) == record
+
+
+def test_shutdown_alias_keeps_power_off_registered(home: Path, monkeypatch) -> None:
+    """The alias does not replace ``power-off`` in the command group."""
+    _seed_token()
+    monkeypatch.setattr(
+        instance_commands.instance_handler,
+        "power_off",
+        lambda client, instance_id: {"instance_uuid": instance_id, "powered_off": True},
+    )
+
+    result = CliRunner().invoke(main, ["instance", "power-off", INSTANCE_UUID])
+
+    assert result.exit_code == 0, result.output
+    assert f"Power-off requested for instance {INSTANCE_UUID}." in result.output
+
+
 def test_reset_forwards_instance_and_returns_json(home: Path, monkeypatch) -> None:
     """``--yes`` skips the prompt, forwards the UUID, and emits the result."""
     _seed_token()

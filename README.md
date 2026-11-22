@@ -294,6 +294,7 @@ autodl instance power-on <instance-uuid>
 autodl instance power-on <instance-uuid> --non-gpu
 autodl instance power-on <instance-uuid> --wait
 autodl instance power-off <instance-uuid>
+autodl instance shutdown <instance-uuid>
 autodl instance schedule-shutdown <instance-uuid> --at "2026-11-13 00:00"
 autodl instance schedule-shutdown <instance-uuid> --in 4h
 autodl instance cancel-shutdown <instance-uuid>
@@ -322,7 +323,7 @@ autodl instance clone <instance-uuid> --machine-id 1c0641804d --gpu-num 2 \
 `power-on` posts to `/api/v1/instance/power_on`; AutoDL accepts the request
 immediately, and the instance may take a moment to show as running. Pass
 `--non-gpu` to start it in CPU-only mode, which boots without its GPU cards and
-shows as `CPU` in `instance list`. `power-off`
+shows as `CPU` in `instance list`. `power-off` (also available as `shutdown`)
 posts to `/api/v1/instance/power_off` and keeps the data disk; AutoDL releases
 a powered-off instance after the retention window shown by `instance list`
 unless it is powered on again. `reset` posts to `/api/v1/instance/init` and

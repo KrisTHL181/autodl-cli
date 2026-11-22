@@ -27,8 +27,9 @@ logger = logging.getLogger(__name__)
 #: typed tools and refused by ``autodl_run``. ``instance ssh`` is *not* excluded:
 #: the server sets ``AUTODL_MCP=1`` on every child, and the command prints the
 #: ssh command instead of exec'ing it in that mode. ``instance ssh-config`` only
-#: prints text and stays exposed.
-EXCLUDED_PATHS: frozenset[tuple[str, ...]] = frozenset({("auth", "paste")})
+#: prints text and stays exposed. ``instance shutdown`` is the CLI alias of
+#: ``instance power-off``; the typed tool already exists as ``instance_power_off``.
+EXCLUDED_PATHS: frozenset[tuple[str, ...]] = frozenset({("auth", "paste"), ("instance", "shutdown")})
 
 
 def _load_cli() -> click.Group | None:
