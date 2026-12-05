@@ -1,0 +1,6 @@
+{
+  "name": "autodl",
+  "kind": "command-line tool",
+  "description": "a command-line client and Python SDK for AutoDL, a Chinese GPU cloud platform. It authenticates with a browser session, browses GPU capacity and images, and creates, powers, saves, and releases container instances.",
+  "example": "`instance list` can now narrow results by sub-user name without fetching the whole account"
+}
